@@ -1,0 +1,63 @@
+{
+  "note": "Captured from the pinned regtest lotusd v20.0.0 (daemon/.build/v2): createrawtransaction (fabricated outpoint; this chain cannot hold legacy UTXOs) → converttopsbt → decodepsbt → analyzepsbt → walletprocesspsbt → finalizepsbt.",
+  "psbt": "cHNidP8BAFUCAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD/////AUBCDwAAAAAAGXapFD31U0vm77fG2WNPPNePGBNRVNL5iKwAAAAAAAAA",
+  "decode": {
+    "tx": {
+      "txid": "043ba702074702cc32ee1ac1603dd27ebf499119ef176e317c70a2769c609849",
+      "hash": "043ba702074702cc32ee1ac1603dd27ebf499119ef176e317c70a2769c609849",
+      "version": 2,
+      "size": 85,
+      "locktime": 0,
+      "vin": [
+        {
+          "txid": "1111111111111111111111111111111111111111111111111111111111111111",
+          "vout": 0,
+          "scriptSig": {
+            "asm": "",
+            "hex": ""
+          },
+          "sequence": 4294967295
+        }
+      ],
+      "vout": [
+        {
+          "value": 1,
+          "n": 0,
+          "scriptPubKey": {
+            "asm": "OP_DUP OP_HASH160 3df5534be6efb7c6d9634f3cd78f18135154d2f9 OP_EQUALVERIFY OP_CHECKSIG",
+            "hex": "76a9143df5534be6efb7c6d9634f3cd78f18135154d2f988ac",
+            "reqSigs": 1,
+            "type": "pubkeyhash",
+            "addresses": [
+              "ecregtest:qq7l256tumhm03kevd8ne4u0rqf4z4xjlyrewdjx7m"
+            ]
+          }
+        }
+      ]
+    },
+    "inputs": [
+      {}
+    ],
+    "outputs": [
+      {}
+    ]
+  },
+  "analyze": {
+    "inputs": [
+      {
+        "has_utxo": false,
+        "is_final": false,
+        "next": "updater"
+      }
+    ],
+    "next": "updater"
+  },
+  "process": {
+    "psbt": "cHNidP8BAFUCAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD/////AUBCDwAAAAAAGXapFD31U0vm77fG2WNPPNePGBNRVNL5iKwAAAAAAAAiAgOQkjNsbobw7NTVjToCzgRiOUR0INCpEmGjQMYMOUglwhDZmOaEAAAAgAAAAIABAACAAA==",
+    "complete": false
+  },
+  "finalize": {
+    "psbt": "cHNidP8BAFUCAAAAARERERERERERERERERERERERERERERERERERERERERERAAAAAAD/////AUBCDwAAAAAAGXapFD31U0vm77fG2WNPPNePGBNRVNL5iKwAAAAAAAAA",
+    "complete": false
+  }
+}
