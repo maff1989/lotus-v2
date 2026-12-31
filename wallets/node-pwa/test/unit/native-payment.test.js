@@ -94,6 +94,76 @@ for (const order of [undefined, 'reverse-native', 'native']) {
   });
 }
 
+test('reviewNativePayment calibrates the branch order on nodes that return raw roots without advertising it', async () => {
+  const recipients = [{
+    netUnits: 1_000_000n,
+    nativePolicy: `00000000000000000001${RECIPIENT_RAW_ROOT}010100`,
+  }];
+  const rpc = {
+    async call(method, params) {
+      if (method === 'decodepsbt') {
+        return {
+          chain_id: CHAIN_ID,
+          tx: {
+            version: 7,
+            txid: TXID,
+            vout: [
+              { flags: 0, branches: [RECIPIENT_RAW_ROOT], paths: [[0]], value_atoms: '1000000' },
+              { flags: 0, branches: [CHANGE_RAW_ROOT], paths: [[0]], value_atoms: '2500000' },
+            ],
+          },
+        };
+      }
+      if (method === 'getaddressinfo') {
+        assert.equal(params[0], encode('rxpi', hexToBytes(CHANGE_RAW_ROOT)));
+        return { native: true, root: CHANGE_RAW_ROOT, known_policy: true, ismine: true };
+      }
+      if (method === 'decoderawtransaction') {
+        return {
+          version: 7,
+          txid: TXID,
+          vout: [
+            { n: 0, value: '1.000000', scriptPubKey: { hex: rawOutputPolicy(1_000_000n, RECIPIENT_RAW_ROOT) } },
+            { n: 1, value: '2.500000', scriptPubKey: { hex: rawOutputPolicy(2_500_000n, CHANGE_RAW_ROOT) } },
+          ],
+        };
+      }
+      throw new Error(`unexpected RPC ${method}`);
+    },
+  };
+  const profile = { network: { chainid: CHAIN_ID }, address: { nativeHrp: 'rxpi' } };
+  const review = await reviewNativePayment(rpc, profile, 'probe', { psbt: 'cHNidA==', changepos: 1 }, recipients);
+  assert.equal(review.txid, TXID);
+  assert.deepEqual(review.outputs.map((o) => o.root), [RECIPIENT_RAW_ROOT, CHANGE_RAW_ROOT]);
+  await verifyFinalNativePayment(rpc, '0700', 6, review);
+});
+
+test('reviewNativePayment still rejects branches matching neither order when no order is advertised', async () => {
+  const recipients = [{
+    netUnits: 1_000_000n,
+    nativePolicy: `00000000000000000001${RECIPIENT_RAW_ROOT}010100`,
+  }];
+  const rpc = {
+    async call() {
+      return {
+        chain_id: CHAIN_ID,
+        tx: {
+          version: 7,
+          txid: TXID,
+          vout: [
+            { flags: 0, branches: ['ff'.repeat(32)], paths: [[0]], value_atoms: '1000000' },
+          ],
+        },
+      };
+    },
+  };
+  const profile = { network: { chainid: CHAIN_ID }, address: { nativeHrp: 'rxpi' } };
+  await assert.rejects(
+    reviewNativePayment(rpc, profile, 'probe', { psbt: 'cHNidA==', changepos: -1 }, recipients),
+    /different recipient or amount/,
+  );
+});
+
 test('reviewNativePayment rejects unreversed branch roots when reversed order is active', async () => {
   const { profile, recipients } = makeFixture('reverse-native');
   const rpc = {

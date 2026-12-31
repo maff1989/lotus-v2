@@ -10,6 +10,8 @@ import {
   sendOptions,
 } from '../../src/lib/coincontrol.js';
 import { RpcError } from '../../src/lib/rpc.js';
+import { encode } from '../../src/lib/xpiaddr.js';
+import { hexToBytes } from '../../src/lib/mining-hashes.js';
 
 const T1 = 'ab'.repeat(32);
 const T2 = 'cd'.repeat(32);
@@ -30,6 +32,17 @@ const LOCKED = [{ txid: T2, vout: 3 }];
 
 function profile(decimals = 2) {
   return { decimals, ticker: 'XEC', features: { nativeTransactions: false } };
+}
+
+const NATIVE_ROOT = '11'.repeat(32);
+const NATIVE_POLICY_SCRIPT = `00${'00'.repeat(8)}01${NATIVE_ROOT}010100`;
+
+function nativeProfile() {
+  return { decimals: 6, address: { nativeHrp: 'rxpi' }, features: { nativeTransactions: true } };
+}
+
+function withoutT2() {
+  return UNSPENTS.filter((u) => !(u.txid === T2 && u.vout === 3));
 }
 
 /** Mocked node RPC per the house pattern: records every call, throws on unexpected methods. */
@@ -126,6 +139,92 @@ test('loadInputs batches listunspent and listlockunspent on one wallet-bound cal
 test('loadInputs propagates a failed batch result instead of showing partial data', async () => {
   const rpc = makeRpc({ listunspent: () => { throw new Error('wallet busy'); }, listlockunspent: () => [] });
   await assert.rejects(loadInputs(rpc, profile(2), 'w1'), /wallet busy/);
+});
+
+test('loadInputs restores a locked outpoint the node omitted from listunspent', async () => {
+  const rpc = makeRpc({
+    listunspent: () => withoutT2(),
+    listlockunspent: () => LOCKED,
+    gettxout: ([txid, vout]) => {
+      assert.deepEqual([txid, vout], [T2, 3]);
+      return { confirmations: 7, value: '0.25', scriptPubKey: { hex: NATIVE_POLICY_SCRIPT } };
+    },
+  });
+  const { rows } = await loadInputs(rpc, nativeProfile(), 'w1');
+  assert.deepEqual(rpc.calls[0], {
+    batch: [{ method: 'listunspent', params: [] }, { method: 'listlockunspent', params: [] }],
+    opts: { wallet: 'w1' },
+  });
+  // Enrichment is node-level: no wallet binding on the gettxout batch.
+  assert.deepEqual(rpc.calls[1], { batch: [{ method: 'gettxout', params: [T2, 3] }] });
+  assert.equal(rpc.calls.length, 2);
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.locked, true);
+  assert.equal(lockedRow.selectable, false);
+  assert.equal(lockedRow.units, 250_000n);
+  assert.equal(lockedRow.confirmations, 7);
+  assert.equal(lockedRow.address, encode('rxpi', hexToBytes(NATIVE_ROOT)));
+  assert.equal(lockedRow.label, '');
+});
+
+test('loadInputs keeps a listed locked row without a gettxout round trip', async () => {
+  const rpc = makeRpc({ listunspent: () => UNSPENTS, listlockunspent: () => LOCKED });
+  const { rows } = await loadInputs(rpc, profile(2), 'w1');
+  assert.equal(rpc.calls.length, 1);
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.locked, true);
+  assert.equal(lockedRow.units, 25n);
+});
+
+test('loadInputs renders a spent locked outpoint with an unknown amount instead of throwing', async () => {
+  const rpc = makeRpc({
+    listunspent: () => withoutT2(),
+    listlockunspent: () => LOCKED,
+    gettxout: () => null,
+  });
+  const { rows } = await loadInputs(rpc, nativeProfile(), 'w1');
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.units, null);
+  assert.equal(lockedRow.locked, true);
+  assert.equal(lockedRow.selectable, false);
+  assert.equal(lockedRow.confirmations, 0);
+  assert.equal(lockedRow.address, `${T2.slice(0, 10)}…${T2.slice(-10)}:3`);
+});
+
+test('loadInputs shows the truncated outpoint when the locked script cannot be parsed', async () => {
+  const rpc = makeRpc({
+    listunspent: () => withoutT2(),
+    listlockunspent: () => LOCKED,
+    gettxout: () => ({ confirmations: 2, value: '0.25', scriptPubKey: { hex: '76a9140088ac' } }),
+  });
+  const { rows } = await loadInputs(rpc, nativeProfile(), 'w1');
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.address, `${T2.slice(0, 10)}…${T2.slice(-10)}:3`);
+  assert.equal(lockedRow.units, 250_000n);
+});
+
+test('loadInputs never encodes an address for a locked row on a legacy profile', async () => {
+  const rpc = makeRpc({
+    listunspent: () => withoutT2(),
+    listlockunspent: () => LOCKED,
+    gettxout: () => ({ confirmations: 2, value: '0.25', scriptPubKey: { hex: NATIVE_POLICY_SCRIPT } }),
+  });
+  const { rows } = await loadInputs(rpc, profile(2), 'w1');
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.address, `${T2.slice(0, 10)}…${T2.slice(-10)}:3`);
+});
+
+test('loadInputs treats a failed gettxout enrichment like a spent outpoint', async () => {
+  const rpc = makeRpc({
+    listunspent: () => withoutT2(),
+    listlockunspent: () => LOCKED,
+    gettxout: () => { throw new Error('node busy'); },
+  });
+  const { rows } = await loadInputs(rpc, nativeProfile(), 'w1');
+  const lockedRow = rows.find((r) => r.txid === T2);
+  assert.equal(lockedRow.units, null);
+  assert.equal(lockedRow.locked, true);
+  assert.equal(lockedRow.selectable, false);
 });
 
 const INPUTS = [{ txid: T1, vout: 0 }, { txid: T2, vout: 3 }];

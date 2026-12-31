@@ -51,19 +51,26 @@ test('the drawer locks an input and native funding spends other inputs', async (
     const unspent = await node.rpc('listunspent', [], 'coin-control');
     expect(unspent.length, 'matured mining left several inputs').toBeGreaterThan(1);
     const target = { txid: unspent[0].txid, vout: unspent[0].vout };
-    const knownTxids = new Set(unspent.map((u) => u.txid));
+    const knownTxids = unspent.map((u) => u.txid);
 
     const lock = page.getByTestId('utxo-lock').first();
     await lock.click();
-    await expect(lock).toHaveAttribute('aria-pressed', 'true');
+    // This daemon omits the locked outpoint from listunspent; the drawer
+    // restores it from the lock list, so it stays visible as the last row.
+    const lockedRow = page.getByTestId('utxo-row').last();
+    await expect(lockedRow).toBeVisible();
+    await expect(lockedRow.getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'true');
     expect(await node.rpc('listlockunspent', [], 'coin-control')).toEqual([target]);
 
-    await lock.click();
-    await expect(lock).toHaveAttribute('aria-pressed', 'false');
+    // Unlocked, the row is a plain listunspent entry again, at its own position.
+    await lockedRow.getByTestId('utxo-lock').click();
+    const restored = page.getByTestId('utxo-row').first();
+    await expect(restored).toContainText(unspent[0].address);
+    await expect(restored.getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'false');
     expect(await node.rpc('listlockunspent', [], 'coin-control')).toEqual([]);
 
-    await lock.click();
-    await expect(lock).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('utxo-lock').first().click();
+    await expect(page.getByTestId('utxo-row').last().getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'true');
     expect(await node.rpc('listlockunspent', [], 'coin-control')).toEqual([target]);
     await page.getByRole('button', { name: 'Cancel' }).click();
     await expect(drawer).toHaveCount(0);
