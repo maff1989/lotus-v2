@@ -223,3 +223,4 @@ export type {
   LotusBlockHeader,
   LotusBlockTransaction,
 } from './lotus/block.js'
+export * from './lotus/psbt.js'
