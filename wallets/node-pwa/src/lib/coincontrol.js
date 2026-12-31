@@ -2,9 +2,14 @@
 // locks (lockunspent/listlockunspent), and build the explicit-input parameters
 // for the legacy fee preview (walletcreatefundedpsbt) and the send RPC.
 // Rows preserve the node's listunspent order; a row is selectable only when
-// the node reports it spendable and safe.
+// the node reports it spendable and safe. This daemon omits locked outpoints
+// from listunspent, so locked rows are restored from the lock list and
+// enriched with node-level gettxout data.
 
 import { fromRpc, toRpc } from './amount.js';
+import { ADDRESS_POLICY } from './native-payment.js';
+import { hexToBytes } from './mining-hashes.js';
+import { encode } from './xpiaddr.js';
 
 function outpointOf(entry) {
   if (typeof entry?.txid !== 'string' || !/^[0-9a-f]{64}$/i.test(entry.txid) ||
@@ -77,17 +82,64 @@ export async function lockInput(rpc, wallet, row) {
   return rpc.call('lockunspent', lockParams(row), { wallet });
 }
 
+/** Short non-address stand-in for an outpoint whose address cannot be read. */
+function shortOutpoint({ txid, vout }) {
+  const t = String(txid);
+  return `${t.length > 21 ? `${t.slice(0, 10)}…${t.slice(-10)}` : t}:${vout}`;
+}
+
 /**
- * One wallet-bound batch of the two lists the drawer needs.
+ * Drawer row for a locked outpoint this daemon omitted from listunspent.
+ * Amount and confirmations come from node-level gettxout; a spent outpoint
+ * (gettxout null, or a failed lookup) keeps the row visible with an unknown
+ * amount. The address is decoded from the plain keyhash payment script when
+ * possible and never fabricated. Locked rows are never selectable.
+ */
+function lockedOnlyRow(outpoint, txout, profile) {
+  const nativeHrp = profile.address?.nativeHrp ?? null;
+  let address = shortOutpoint(outpoint);
+  let units = null;
+  let confirmations = 0;
+  if (txout !== null && txout !== undefined && !(txout instanceof Error)) {
+    const root = nativeHrp ? ADDRESS_POLICY.exec(String(txout.scriptPubKey?.hex ?? ''))?.[1] : undefined;
+    if (root) {
+      try { address = encode(nativeHrp, hexToBytes(root)); } catch { address = shortOutpoint(outpoint); }
+    }
+    try { units = fromRpc(txout.value, profile.decimals); } catch { units = null; }
+    confirmations = Number(txout.confirmations ?? 0);
+  }
+  return {
+    txid: outpoint.txid, vout: outpoint.vout,
+    address, label: '',
+    units,
+    confirmations,
+    spendable: false, safe: false,
+    locked: true, selectable: false,
+  };
+}
+
+/**
+ * One wallet-bound batch of the two lists the drawer needs, plus node-level
+ * gettxout enrichment for locked outpoints this daemon omitted from listunspent.
  * @param {{batch(calls: Array<[string, any[]?]>, opts?: any): Promise<any[]>}} rpc
- * @param {{decimals: number}} profile
+ * @param {{decimals: number, address?: {nativeHrp?: string|null}}} profile
  * @param {string|null} wallet
- * @returns {Promise<{rows: ReturnType<normalizeUtxos>}>}
+ * @returns {Promise<{rows: Array<ReturnType<normalizeUtxos>[number] |
+ *                    {txid: string, vout: number, address: string, label: string,
+ *                     units: bigint|null, confirmations: number, spendable: boolean,
+ *                     safe: boolean, locked: true, selectable: false}>}>}
  */
 export async function loadInputs(rpc, profile, wallet) {
   const [unspent, locked] = await rpc.batch([['listunspent'], ['listlockunspent']], { wallet });
   for (const result of [unspent, locked]) if (result instanceof Error) throw result;
-  return { rows: normalizeUtxos(unspent, locked, profile.decimals) };
+  const rows = normalizeUtxos(unspent, locked, profile.decimals);
+  const listed = new Set(rows.map(outpointKey));
+  const missing = locked.filter((o) => !listed.has(outpointKey(o)));
+  if (missing.length > 0) {
+    const txouts = await rpc.batch(missing.map((o) => ['gettxout', [o.txid, o.vout]]));
+    rows.push(...missing.map((o, i) => lockedOnlyRow(o, txouts[i], profile)));
+  }
+  return { rows };
 }
 
 function subtractFeeIndices(outputs) {

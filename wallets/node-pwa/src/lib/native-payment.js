@@ -4,12 +4,35 @@ import { bytesToHex, hexToBytes } from './mining-hashes.js';
 import { encode } from './xpiaddr.js';
 
 const HASH_HEX = /^[0-9a-f]{64}$/;
-const ADDRESS_POLICY = /^00(?:00){8}01([0-9a-f]{64})010100$/;
+
+/** Plain single-branch keyhash payment script: the 32-byte root sits at byte 10. */
+export const ADDRESS_POLICY = /^00(?:00){8}01([0-9a-f]{64})010100$/;
 const MAX_OUTPUT_ATOMS = 1n << 62n;
 
 function rpcHashToRawHex(hex, rpcHashOrder) {
   if (rpcHashOrder === 'digest') return hex;
   return bytesToHex(hexToBytes(hex).reverse());
+}
+
+function reverseHex(hex) {
+  return bytesToHex(hexToBytes(hex).reverse());
+}
+
+/**
+ * When the node advertises an RPC hash order, it is used strictly. Otherwise
+ * the order is calibrated from the review itself: the recipients' scriptPubKey
+ * roots are raw, so whichever interpretation (direct or byte-reversed) matches
+ * the funded branches is the node's convention. Nodes at different pins return
+ * decodepsbt branches in different orders and older ones do not advertise it.
+ */
+function resolveRpcHashOrder(branches, expectedRoots, advertisedOrder) {
+  if (advertisedOrder !== undefined) return lotusRpcHashOrder(advertisedOrder);
+  for (const branch of branches) {
+    if (typeof branch !== 'string' || !HASH_HEX.test(branch)) continue;
+    if (expectedRoots.includes(branch)) return 'digest';
+    if (expectedRoots.includes(reverseHex(branch))) return 'reversed';
+  }
+  return lotusRpcHashOrder();
 }
 
 function plainOutput(output, rpcHashOrder) {
@@ -27,7 +50,6 @@ function plainOutput(output, rpcHashOrder) {
 }
 
 export async function reviewNativePayment(rpc, profile, wallet, funded, recipients) {
-  const rpcHashOrder = lotusRpcHashOrder(profile);
   const { tx, chain_id: chainId } = await rpc.call('decodepsbt', [funded.psbt]) ?? {};
   if (chainId !== profile.network.chainid || tx?.version !== 7 ||
       typeof tx.txid !== 'string' || !HASH_HEX.test(tx.txid)) {
@@ -39,9 +61,15 @@ export async function reviewNativePayment(rpc, profile, wallet, funded, recipien
       tx.vout.length !== recipients.length + Number(change)) {
     throw new Error('The wallet returned an unexpected number of payment outputs.');
   }
+  const expectedRoots = recipients.map((recipient) => ADDRESS_POLICY.exec(recipient.nativePolicy)?.[1]);
+  const rpcHashOrder = resolveRpcHashOrder(
+    tx.vout.slice(0, recipients.length).map((output) => output?.branches?.[0]),
+    expectedRoots.filter((root) => typeof root === 'string'),
+    profile.network.rpcGenesisByteOrder,
+  );
   const outputs = tx.vout.map((output) => plainOutput(output, rpcHashOrder));
   for (const [index, recipient] of recipients.entries()) {
-    const expectedRoot = ADDRESS_POLICY.exec(recipient.nativePolicy)?.[1];
+    const expectedRoot = expectedRoots[index];
     if (outputs[index].atoms !== recipient.netUnits || outputs[index].root !== expectedRoot) {
       throw new Error('The wallet prepared a different recipient or amount.');
     }

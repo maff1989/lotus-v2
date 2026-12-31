@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createDevServer } from '../../tools/devserver.mjs';
 import { chainDiscovery } from '../helpers/chain-discovery.mjs';
-import { encodeTyped } from '../../src/lib/xpiaddr.js';
+import { encode, encodeTyped } from '../../src/lib/xpiaddr.js';
+import { hexToBytes } from '../../src/lib/mining-hashes.js';
 const COMPACT_SIGNATURE = Buffer.from([31, ...new Uint8Array(64).fill(1)]).toString('base64');
 const feeVectors = JSON.parse(readFileSync(new URL('../../../../tools/lotus-v2-reference/vectors/fee_vectors.json', import.meta.url), 'utf8'));
 expect(feeVectors.schema).toBe('lotus/fee-vectors/11');
@@ -41,6 +42,7 @@ async function mount(page, kind, config = {}) {
     const { MessagesView } = await import('/wallet/views/messages.js');
     const { MiningView } = await import('/wallet/views/mining.js');
     window.calls = [];
+    window.walletUtxos = (config.unspents ?? []).map((u) => ({ ...u }));
     window.lockedOutpoints = (config.lockedUtxos ?? []).map((o) => ({ ...o }));
     window.workerStarts = 0; window.workerStops = 0;
     if (config.fakeWorker) {
@@ -97,8 +99,17 @@ async function mount(page, kind, config = {}) {
       rpc: { async call(method, params, opts) {
         window.calls.push({ method, params, ...(opts ? { wallet: opts.wallet } : {}) });
         if (config.fail && method === config.fail) throw new Error(config.failureMessage ?? 'RPC denied');
-        if (method === 'listunspent') return config.unspents ?? [];
+        if (method === 'listunspent') {
+          // Model this daemon: locked outpoints are omitted from listunspent.
+          const locked = new Set(window.lockedOutpoints.map((o) => `${o.txid}:${o.vout}`));
+          return window.walletUtxos.filter((u) => !locked.has(`${u.txid}:${u.vout}`));
+        }
         if (method === 'listlockunspent') return window.lockedOutpoints;
+        if (method === 'gettxout') {
+          const [txid, vout] = params;
+          const u = window.walletUtxos.find((x) => x.txid === txid && x.vout === vout);
+          return u ? { confirmations: u.confirmations, value: u.amount, scriptPubKey: { hex: u.scriptPubKey } } : null;
+        }
         if (method === 'lockunspent') {
           const [unlock, outs] = params;
           const key = (o) => `${o.txid}:${o.vout}`;
@@ -714,13 +725,22 @@ test('legacy coin control requires a selected input before a custom change addre
   await expect(page.getByTestId('apply-inputs')).toBeDisabled();
 });
 
-test('native coin control lists inputs with lock toggles only and no manual selection', async ({ page }) => {
+const nativeRootA = '11'.repeat(32);
+const nativeRootB = '22'.repeat(32);
+const nativePolicyScript = (root) => `00${'00'.repeat(8)}01${root}010100`;
+const nativeAddr = (root) => encode('rxpi', hexToBytes(root));
+const nativeUnspents = [
+  { txid: 'ab'.repeat(32), vout: 0, address: nativeAddr(nativeRootA), scriptPubKey: nativePolicyScript(nativeRootA),
+    amount: 5.25, confirmations: 4, spendable: true, solvable: true, safe: true },
+  { txid: 'cd'.repeat(32), vout: 2, address: nativeAddr(nativeRootB), scriptPubKey: nativePolicyScript(nativeRootB),
+    amount: 2.5, confirmations: 10, spendable: true, solvable: true, safe: true },
+];
+
+test('native coin control keeps a locked row visible from the lock list and unlocks it back into the listed inputs', async ({ page }) => {
   await mount(page, 'send', {
     native: true,
-    unspents: [
-      { txid: 'ab'.repeat(32), vout: 0, address: 'rxpi1qone', scriptPubKey: '00', amount: 5.25, confirmations: 4, spendable: true, solvable: true, safe: true },
-      { txid: 'cd'.repeat(32), vout: 2, address: 'rxpi1qtwo', scriptPubKey: '01', amount: 2.5, confirmations: 10, spendable: true, solvable: true, safe: true },
-    ],
+    unspents: nativeUnspents,
+    lockedUtxos: [{ txid: 'ab'.repeat(32), vout: 0 }],
     balances: { mine: { trusted: '7.75', untrusted_pending: '0.00', immature: '2.50' } },
   });
   await page.getByTestId('open-inputs').click();
@@ -732,15 +752,26 @@ test('native coin control lists inputs with lock toggles only and no manual sele
   await expect(page.getByTestId('coin-control-note')).toContainText('confirmed inputs automatically');
   await expect(page.getByTestId('coin-control-note')).toContainText('Locked inputs are excluded');
   await expect(page.getByTestId('immature-footnote')).toContainText('2.50');
-  const lock = page.getByTestId('utxo-lock').first();
-  await lock.click();
-  expect(await page.evaluate(() => window.calls.find((c) => c.method === 'lockunspent').params)).toEqual([false, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
-  await expect(lock).toHaveAttribute('aria-pressed', 'true');
-  await expect(lock).toHaveText('Unlock');
-  await lock.click();
-  expect(await page.evaluate(() => window.calls.filter((c) => c.method === 'lockunspent')[1].params)).toEqual([true, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
-  await expect(lock).toHaveAttribute('aria-pressed', 'false');
-  await expect(lock).toHaveText('Lock');
+  // The daemon omits the locked outpoint from listunspent; the drawer restores
+  // it from the lock list, enriched with node-level gettxout data.
+  const lockedRow = page.getByTestId('utxo-row').last();
+  await expect(lockedRow).toContainText(nativeAddr(nativeRootA));
+  await expect(lockedRow).toContainText('5.25');
+  await expect(lockedRow.getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'true');
+  // Unlocking returns the row to its full listunspent data at its own position.
+  await lockedRow.getByTestId('utxo-lock').click();
+  const restored = page.getByTestId('utxo-row').first();
+  await expect(restored).toContainText(nativeAddr(nativeRootA));
+  await expect(restored.getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'false');
+  const calls = await page.evaluate(() => window.calls);
+  expect(calls.filter((c) => c.method === 'gettxout')).toEqual([{ method: 'gettxout', params: ['ab'.repeat(32), 0] }]);
+  expect(calls.find((c) => c.method === 'lockunspent').params).toEqual([true, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
+  // Re-lock: the row moves back to the lock-list-only tail.
+  await restored.getByTestId('utxo-lock').click();
+  const lockedAgain = page.getByTestId('utxo-row').last();
+  await expect(lockedAgain.getByTestId('utxo-lock')).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => window.calls.filter((c) => c.method === 'lockunspent')[1].params)).toEqual([false, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
+  expect(await page.evaluate(() => window.calls.filter((c) => c.method === 'gettxout').length)).toBe(2);
 });
 
 test('coin control drawer omits the immature footnote when nothing is immature', async ({ page }) => {

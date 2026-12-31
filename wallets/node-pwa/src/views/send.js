@@ -386,7 +386,9 @@ function CoinControlDrawer({ app, state, applied, onApply, onClose }) {
                 ${native ? null : html`<td><input type="checkbox" data-testid="utxo-select" checked=${sel.has(outpointKey(row))}
                   disabled=${!row.selectable} onChange=${() => toggleSelect(row)}
                   aria-label=${`Select input ${row.address}`} /></td>`}
-                <td class="num" data-testid="utxo-amount"><${Amount} units=${row.units} profile=${p} /></td>
+                <td class="num" data-testid="utxo-amount">${row.units === null
+                  ? html`<span class="muted" data-testid="utxo-amount-unknown">unknown</span>`
+                  : html`<${Amount} units=${row.units} profile=${p} />`}</td>
                 <td class="num" data-testid="utxo-confirmations">${row.confirmations}</td>
                 <td class="mono wrap">${row.address}${row.label ? html`<div class="muted">${row.label}</div>` : null}</td>
                 <td><button type="button" class="secondary small" data-testid="utxo-lock"
