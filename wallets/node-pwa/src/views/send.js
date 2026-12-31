@@ -2,10 +2,11 @@
 // unlock prompt for encrypted wallets, payment URIs.
 
 import { html, useEffect, useRef, useState } from '../vendor/htm-preact-standalone.mjs';
-import { Amount, Modal, ErrorText, Field } from '../ui/components.js';
+import { Amount, Modal, ErrorText, Field, Spinner, useAsync } from '../ui/components.js';
 import { AddressInput, useAddressValidation } from '../ui/address.js';
 import { parseAmount, toRpc, fromRpc, AmountError } from '../lib/amount.js';
 import { reviewNativePayment, verifyFinalNativePayment } from '../lib/native-payment.js';
+import { fundedPsbtParams, sendOptions, loadInputs, lockInput, outpointKey } from '../lib/coincontrol.js';
 import { RpcError, describeError, RPC_WALLET_PASSPHRASE_INCORRECT } from '../lib/rpc.js';
 import { routeHash } from '../router.js';
 import { NoWallet } from './overview.js';
@@ -80,13 +81,17 @@ export function SendView({ app, state }) {
   const [result, setResult] = useState(null);
   const [reviewError, setReviewError] = useState(null);
   const [reviewBusy, setReviewBusy] = useState(false);
+  // Coin control selection: { inputs: [{txid, vout}], changeAddress } or null
+  // for the wallet's own funding. Active only on the inherited-format path.
+  const [coinControl, setCoinControl] = useState(null);
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const p = state.profile;
   if (state.wallet === null) return html`<${NoWallet} state=${state} />`;
 
   const onValidation = (id, v) => { validations.current[id] = v; force((n) => n + 1); };
   const update = (i) => (r) => setRecipients((rs) => rs.map((x, k) => (k === i ? r : x)));
   const remove = (i) => () => setRecipients((rs) => rs.filter((_, k) => k !== i));
-  const clear = () => { setRecipients([blank()]); setErrors({}); setResult(null); };
+  const clear = () => { setRecipients([blank()]); setErrors({}); setResult(null); setCoinControl(null); };
 
   const review = async (e) => {
     e.preventDefault();
@@ -119,6 +124,25 @@ export function SendView({ app, state }) {
     setErrors(errs);
     if (Object.keys(errs).length) return;
     if (native && !p.wallet.nativeSending) throw new Error('This node does not advertise native wallet sending. Upgrade Lotusd before sending native funds.');
+    // The coin control change address is revalidated here, like the recipient
+    // addresses above, so a stale debounced verdict never authorizes it.
+    let cc = null;
+    if (!native && coinControl?.inputs?.length) {
+      let changeAddress = coinControl.changeAddress || '';
+      if (changeAddress) {
+        let verified = false;
+        try {
+          const res = await app.rpc.call('validateaddress', [changeAddress]);
+          verified = res.isvalid === true &&
+            (typeof res.address !== 'string' || res.address.toLowerCase() === changeAddress.toLowerCase());
+          if (verified && typeof res.address === 'string') changeAddress = res.address;
+        } catch {
+          verified = false;
+        }
+        if (!verified) throw new Error('The change address is not a valid address for this node.');
+      }
+      cc = { inputs: coinControl.inputs, changeAddress };
+    }
     // The native path reviews a funded PSBT and signs that exact document.
     // Legacy fee preview is best-effort and keeps the existing sendmany path.
     let fee = null;
@@ -148,18 +172,20 @@ export function SendView({ app, state }) {
       nativeReview = await reviewNativePayment(app.rpc, p, wallet, funded, outputs);
       psbt = funded.psbt;
     } else try {
-      const funded = await app.walletCall('walletcreatefundedpsbt', [
-        [],
-        outputs.map((o) => ({ [o.address]: toRpc(o.units, p.decimals) })),
-        0,
-        { subtractFeeFromOutputs: outputs.flatMap((o, i) => (o.subtractFee ? [i] : [])) },
-      ]);
+      const funded = await app.walletCall('walletcreatefundedpsbt', cc
+        ? fundedPsbtParams(cc.inputs, outputs, p.decimals, cc.changeAddress)
+        : [
+          [],
+          outputs.map((o) => ({ [o.address]: toRpc(o.units, p.decimals) })),
+          0,
+          { subtractFeeFromOutputs: outputs.flatMap((o, i) => (o.subtractFee ? [i] : [])) },
+        ]);
       fee = fromRpc(funded.fee, p.decimals);
     } catch (err) {
       feeError = describeError(err);
     }
     const wi = state.walletInfo;
-    setConfirm({ outputs, fee, feeError, psbt, nativeReview, wallet, needsUnlock: wi?.unlocked_until !== undefined && Number(wi.unlocked_until) === 0 });
+    setConfirm({ outputs, fee, feeError, psbt, nativeReview, cc, wallet, needsUnlock: wi?.unlocked_until !== undefined && Number(wi.unlocked_until) === 0 });
     } catch (err) { setReviewError(err); }
     finally { setReviewBusy(false); }
   };
@@ -182,13 +208,17 @@ export function SendView({ app, state }) {
       <div class="actions">
         <button type="button" class="secondary" onClick=${() => setRecipients((rs) => [...rs, blank()])}>Add recipient</button>
         <button type="button" class="secondary" onClick=${clear}>Clear all</button>
+        <button type="button" class="secondary" data-testid="open-inputs" onClick=${() => setDrawerOpen(true)}>Inputs...</button>
         <span class="spacer"></span>
         <span class="muted">${p.wallet.nativeSending ? 'Wallet balance:' : 'Available:'} <${Amount} value=${state.balances?.mine?.trusted} profile=${p} /></span>
         <button type="submit" disabled=${reviewBusy}>${reviewBusy ? 'Preparing…' : 'Review'}</button>
       </div>
+      ${coinControl ? html`<p class="muted" data-testid="coin-control-summary">Coin control is on: ${coinControl.inputs.length} input${coinControl.inputs.length === 1 ? '' : 's'} selected${coinControl.changeAddress ? ', custom change address' : ''}.</p>` : null}
       ${confirm ? html`<${ConfirmSend} app=${app} state=${state} confirm=${confirm}
           onClose=${() => setConfirm(null)}
           onSent=${(r) => { setConfirm(null); setResult(r); setRecipients([blank()]); setErrors({}); app.refresh(); }} />` : null}
+      ${drawerOpen ? html`<${CoinControlDrawer} app=${app} state=${state} applied=${coinControl}
+          onApply=${setCoinControl} onClose=${() => setDrawerOpen(false)} />` : null}
     </form>`;
 }
 
@@ -228,6 +258,10 @@ function ConfirmSend({ app, state, confirm, onClose, onSent }) {
         if (txid !== confirm.nativeReview.txid) {
           throw new Error('The node returned a different transaction ID. The payment status is unknown.');
         }
+      } else if (confirm.cc) {
+        // Coin control sends through `send` with the exact selected inputs and
+        // change address; option names are snake_case on this daemon.
+        txid = await callWallet('send', [amounts, sendOptions(confirm.cc.inputs, confirm.outputs, confirm.cc.changeAddress)]);
       } else {
         txid = await callWallet('sendmany', ['', amounts, null, null, subtract]);
       }
@@ -278,5 +312,102 @@ function ConfirmSend({ app, state, confirm, onClose, onSent }) {
         <button type="button" onClick=${send} disabled=${busy || (confirm.needsUnlock && !passphrase)} data-testid="confirm-send">
           ${busy ? 'Sending…' : 'Send'}</button>
       </div>
+    <//>`;
+}
+
+/** The coin control drawer: the wallet's inputs with per-row lock toggles, and
+ * on the inherited-format path only, manual selection and a custom change
+ * address. Native funding picks confirmed inputs itself; locks exclude them. */
+function CoinControlDrawer({ app, state, applied, onApply, onClose }) {
+  const p = state.profile;
+  const native = p.features.nativeTransactions;
+  const wallet = state.wallet;
+  const loaded = useAsync(() => loadInputs(app.rpc, p, wallet), []);
+  const [sel, setSel] = useState(() => new Set((applied?.inputs ?? []).map(outpointKey)));
+  const [change, setChange] = useState(applied?.changeAddress ?? '');
+  const [lockError, setLockError] = useState(null);
+  const [busy, setBusy] = useState(null);
+  const changeValidation = useAddressValidation(app, p, change);
+  const rows = loaded.value?.rows ?? [];
+  const selected = rows.filter((r) => sel.has(outpointKey(r)) && r.selectable);
+  const changeValid = !change.trim() || changeValidation.status === 'valid';
+  const changeNeedsSelection = change.trim() !== '' && selected.length === 0;
+  const immature = state.balances?.mine?.immature;
+  let immatureUnits = null;
+  if (immature !== undefined && immature !== null) {
+    try { immatureUnits = fromRpc(immature, p.decimals) || null; } catch { immatureUnits = null; }
+  }
+
+  const toggleSelect = (row) => setSel((s) => {
+    const next = new Set(s);
+    const key = outpointKey(row);
+    if (next.has(key)) next.delete(key); else next.add(key);
+    return next;
+  });
+
+  const toggleLock = async (row) => {
+    setLockError(null);
+    setBusy(outpointKey(row));
+    try {
+      await lockInput(app.rpc, wallet, row);
+      await loaded.reload();
+    } catch (e) {
+      setLockError(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const apply = () => {
+    if (!changeValid || changeNeedsSelection) return;
+    onApply(selected.length || change.trim()
+      ? { inputs: selected.map(({ txid, vout }) => ({ txid, vout })), changeAddress: change.trim() }
+      : null);
+    onClose();
+  };
+
+  return html`
+    <${Modal} title="Select inputs" wide onClose=${onClose}>
+      <section class="coin-control" data-testid="coin-control">
+        ${native
+          ? html`<p class="muted" data-testid="coin-control-note">This node chooses confirmed inputs automatically for native payments. Locked inputs are excluded from funding.</p>`
+          : html`<p class="muted" data-testid="coin-control-note">Select the inputs this payment spends, or leave everything unselected to let the wallet fund it automatically.</p>`}
+        ${loaded.loading ? html`<${Spinner} />`
+          : loaded.error ? html`<${ErrorText} error=${loaded.error} />`
+          : rows.length === 0 ? html`<p class="muted">No inputs are available yet.</p>` : html`
+        <table class="confirm-table">
+          <thead><tr>
+            ${native ? null : html`<th></th>`}
+            <th>Amount</th><th>Confirmations</th><th>Address</th><th>Lock</th>
+          </tr></thead>
+          <tbody>
+            ${rows.map((row) => html`
+              <tr key=${outpointKey(row)} data-testid="utxo-row">
+                ${native ? null : html`<td><input type="checkbox" data-testid="utxo-select" checked=${sel.has(outpointKey(row))}
+                  disabled=${!row.selectable} onChange=${() => toggleSelect(row)}
+                  aria-label=${`Select input ${row.address}`} /></td>`}
+                <td class="num" data-testid="utxo-amount"><${Amount} units=${row.units} profile=${p} /></td>
+                <td class="num" data-testid="utxo-confirmations">${row.confirmations}</td>
+                <td class="mono wrap">${row.address}${row.label ? html`<div class="muted">${row.label}</div>` : null}</td>
+                <td><button type="button" class="secondary small" data-testid="utxo-lock"
+                      aria-pressed=${row.locked ? 'true' : 'false'} disabled=${busy === outpointKey(row)}
+                      onClick=${() => toggleLock(row)}>${row.locked ? 'Unlock' : 'Lock'}</button></td>
+              </tr>`)}
+          </tbody>
+        </table>`}
+        ${immatureUnits !== null ? html`<p class="muted" data-testid="immature-footnote">Immature balance: <${Amount} units=${immatureUnits} profile=${p} />. Mined funds still maturing cannot be selected yet.</p>` : null}
+        ${!native ? html`
+          <div data-testid="change-address">
+            <${Field} label="Custom change address" id="cc-change" hint="Leave empty to let the wallet choose">
+              <${AddressInput} id="cc-change" value=${change} validation=${changeValidation} onInput=${setChange} />
+            <//>
+          </div>
+          ${changeNeedsSelection ? html`<p class="error" role="alert" data-testid="change-needs-inputs">Select at least one input when using a custom change address.</p>` : null}` : null}
+        <${ErrorText} error=${lockError} />
+        <div class="actions">
+          <button type="button" class="secondary" onClick=${onClose}>Cancel</button>
+          <button type="button" onClick=${apply} disabled=${!changeValid || changeNeedsSelection} data-testid="apply-inputs">Apply</button>
+        </div>
+      </section>
     <//>`;
 }
