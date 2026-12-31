@@ -10,6 +10,10 @@ const COMPACT_SIGNATURE = Buffer.from([31, ...new Uint8Array(64).fill(1)]).toStr
 const feeVectors = JSON.parse(readFileSync(new URL('../../../../tools/lotus-v2-reference/vectors/fee_vectors.json', import.meta.url), 'utf8'));
 expect(feeVectors.schema).toBe('lotus/fee-vectors/11');
 const nativeInputWire = feeVectors.vectors.find(row => row.name === 'keyhash-payment-1in-2out').transaction_hex.slice(32, -180);
+const PSBT_FIXTURES = {
+  native: JSON.parse(readFileSync(new URL('../fixtures/psbt-native.json', import.meta.url), 'utf8')),
+  legacy: JSON.parse(readFileSync(new URL('../fixtures/psbt-legacy.json', import.meta.url), 'utf8')),
+};
 
 let server;
 let base;
@@ -27,7 +31,7 @@ async function mount(page, kind, config = {}) {
   await page.route('**/wallet/test.html', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' }));
   await page.goto(`${base}test.html`);
   if (config.shell) await page.addStyleTag({ url: `${base}app.css` });
-  await page.evaluate(async ({ kind, config, discovery, compactSignature, nativeInputWire }) => {
+  await page.evaluate(async ({ kind, config, discovery, compactSignature, nativeInputWire, psbtFixtures }) => {
     const { html, render } = await import('/wallet/vendor/htm-preact-standalone.mjs');
     const { ChainAdaptor } = await import('/wallet/lib/chain-adaptor.js');
     const { ChainConfig } = await import('/wallet/lib/chainconfig.js');
@@ -35,6 +39,7 @@ async function mount(page, kind, config = {}) {
     const { StatusBar, Sidebar, TopBar } = await import('/wallet/ui/layout.js');
     const { ReceiveView } = await import('/wallet/views/receive.js');
     const { SendView } = await import('/wallet/views/send.js');
+    const { PsbtView } = await import('/wallet/views/psbt.js');
     const { fromRpc, toRpc } = await import('/wallet/lib/amount.js');
     const { bytesToHex, taggedBlake3 } = await import('/wallet/lib/mining-hashes.js');
     const { decodeTyped, encode } = await import('/wallet/lib/xpiaddr.js');
@@ -58,7 +63,7 @@ async function mount(page, kind, config = {}) {
     const discovered = new ChainConfig(discovery);
     const profile = config.disableGpu ? { ...discovered, mining: { supported: false, reason: 'GPU mining is unavailable for this configuration.' } }
       : config.pow ? { ...discovered, mining: { supported: true, descriptor: config.pow } } : discovered;
-    const state = { wallets: config.loaded ?? [], wallet: kind === 'receive' || kind === 'send' || kind === 'mining' || (kind === 'messages' && !config.noWallet) ? '' : null, net: { networkactive: true }, profile, balances: config.balances ?? null };
+    const state = { wallets: config.loaded ?? [], wallet: kind === 'receive' || kind === 'send' || kind === 'mining' || kind === 'psbt' || (kind === 'messages' && !config.noWallet) ? '' : null, net: { networkactive: true }, profile, balances: config.balances ?? null };
     const txid = config.txid ?? 'aa'.repeat(32);
     const changeRoot = '44'.repeat(32);
     let templateOutputs;
@@ -75,7 +80,7 @@ async function mount(page, kind, config = {}) {
       return `00${bytesToHex(value)}01${root}010100`;
     };
     const draw = () => {
-      const View = kind === 'wallets' ? WalletsView : kind === 'receive' ? ReceiveView : kind === 'send' ? SendView : kind === 'messages' ? MessagesView : kind === 'mining' ? MiningView : StatusBar;
+      const View = kind === 'wallets' ? WalletsView : kind === 'receive' ? ReceiveView : kind === 'send' ? SendView : kind === 'messages' ? MessagesView : kind === 'mining' ? MiningView : kind === 'psbt' ? PsbtView : StatusBar;
       const body = html`<${View} app=${app} state=${state} />${config.long ? Array.from({ length: 40 }, (_, i) => html`<section class="card"><h2>More wallet content ${i}</h2><p>Scrollable content with accessible controls.</p><button type="button" id=${`content-${i}`}>Content action ${i}</button></section>`) : null}`;
       render(config.shell ? html`<div class="shell"><${Sidebar} app=${app} state=${state} route=${{ view: kind }} /><div class="main-col"><${TopBar} app=${app} state=${state} /><main class="content" tabindex="0" aria-label="Wallet content">${body}</main><${StatusBar} app=${app} state=${state} /></div></div>` : body, document.getElementById('root'));
     };
@@ -99,6 +104,20 @@ async function mount(page, kind, config = {}) {
       rpc: { async call(method, params, opts) {
         window.calls.push({ method, params, ...(opts ? { wallet: opts.wallet } : {}) });
         if (config.fail && method === config.fail) throw new Error(config.failureMessage ?? 'RPC denied');
+        // PSBT view fixtures: real node replies captured from the pinned regtest node.
+        if (config.psbtDoc === 'native' && method === 'decodepsbt') return psbtFixtures.native.decode;
+        if (config.psbtDoc === 'legacy') {
+          if (method === 'decodepsbt') return psbtFixtures.legacy.decode;
+          if (method === 'analyzepsbt') return psbtFixtures.legacy.analyze;
+          if (method === 'walletprocesspsbt') return { psbt: 'legacy-processed-psbt', complete: false };
+          if (method === 'finalizepsbt') return { psbt: 'legacy-final-psbt', complete: false };
+        }
+        if (config.psbtDoc === 'native') {
+          if (method === 'walletprocesspsbt') return config.psbtIncomplete
+            ? { psbt: 'incomplete-psbt', complete: false, signed_slots: 0, error: 'some slots lack signatures' }
+            : psbtFixtures.native.process;
+          if (method === 'finalizepsbt') return psbtFixtures.native.finalize;
+        }
         if (method === 'listunspent') {
           // Model this daemon: locked outpoints are omitted from listunspent.
           const locked = new Set(window.lockedOutpoints.map((o) => `${o.txid}:${o.vout}`));
@@ -219,7 +238,7 @@ async function mount(page, kind, config = {}) {
     });
     if (config.native) facts.wallet = { native_receiving: { available: true, address_type: 'native', format: 'xpiaddr', template: 'keyhash' }, native_sending: { available: !config.noNativeSend, method: 'walletcreatefundednativepsbt' } };
     return facts;
-  })(), compactSignature: COMPACT_SIGNATURE, nativeInputWire });
+  })(), compactSignature: COMPACT_SIGNATURE, nativeInputWire, psbtFixtures: config.psbtDoc ? PSBT_FIXTURES : null });
 }
 
 test('create default wallet passes empty name and selects it', async ({ page }) => {
@@ -782,4 +801,127 @@ test('coin control drawer omits the immature footnote when nothing is immature',
   await page.getByTestId('open-inputs').click();
   await expect(page.getByRole('dialog', { name: 'Select inputs' })).toBeVisible();
   await expect(page.getByTestId('immature-footnote')).toHaveCount(0);
+});
+
+
+test('psbt view decodes a pasted native document and offers no analyze step', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native' });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-format')).toHaveText('Lotus PSBT');
+  await expect(page.getByTestId('psbt-header')).toContainText(String(PSBT_FIXTURES.native.decode.psbt_version));
+  await expect(page.getByTestId('psbt-header')).toContainText(PSBT_FIXTURES.native.decode.chain_id);
+  await expect(page.getByTestId('psbt-input-row')).toHaveCount(1);
+  await expect(page.getByTestId('psbt-output-row')).toHaveCount(2);
+  await expect(page.getByTestId('psbt-output-row').first()).toContainText('1.50');
+  await expect(page.getByTestId('psbt-fee')).toHaveCount(0);
+  await expect(page.getByTestId('analyze-psbt')).toHaveCount(0);
+  await expect(page.getByTestId('psbt-analysis')).toHaveCount(0);
+  await expect(page.getByTestId('copy-psbt')).toBeVisible();
+  await expect(page.getByTestId('download-psbt')).toBeVisible();
+  expect(await page.evaluate(() => window.calls)).toEqual([
+    { method: 'decodepsbt', params: [PSBT_FIXTURES.native.psbt] },
+  ]);
+});
+
+test('psbt view accepts a .psbt file upload as the document source', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native' });
+  await page.getByTestId('psbt-file').setInputFiles({
+    name: 'transaction.psbt', mimeType: 'text/plain', buffer: Buffer.from(PSBT_FIXTURES.native.psbt, 'utf8'),
+  });
+  await expect(page.getByTestId('psbt-input')).toHaveValue(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-format')).toHaveText('Lotus PSBT');
+});
+
+test('psbt view carries a native document through process, finalize and broadcast with exact parameters', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native' });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-decoded')).toBeVisible();
+  await page.getByTestId('process-psbt').click();
+  await expect(page.getByTestId('psbt-process-result')).toContainText('Signed');
+  await expect(page.getByTestId('psbt-process-result')).toContainText('1 slot');
+  await page.getByTestId('finalize-psbt').click();
+  await expect(page.getByTestId('psbt-finalize-result')).toContainText('Ready to broadcast');
+  await page.getByTestId('broadcast-psbt').click();
+  await expect(page.getByTestId('psbt-txid')).toHaveText('aa'.repeat(32));
+  const calls = await page.evaluate(() => window.calls);
+  const procIdx = calls.findIndex((c) => c.method === 'walletprocesspsbt');
+  const finIdx = calls.findIndex((c) => c.method === 'finalizepsbt');
+  const bcastIdx = calls.findIndex((c) => c.method === 'sendrawtransaction');
+  expect(calls[procIdx]).toEqual({ method: 'walletprocesspsbt', params: [PSBT_FIXTURES.native.psbt, true], wallet: '' });
+  expect(calls[finIdx].params).toEqual([PSBT_FIXTURES.native.process.psbt, true]);
+  expect(calls[bcastIdx].params).toEqual([PSBT_FIXTURES.native.finalize.hex]);
+  expect(procIdx).toBeGreaterThan(-1);
+  expect(procIdx).toBeLessThan(finIdx);
+  expect(finIdx).toBeLessThan(bcastIdx);
+  expect(calls.filter((c) => c.method === 'sendrawtransaction')).toHaveLength(1);
+  expect(calls.some((c) => c.method === 'analyzepsbt')).toBe(false);
+  expect(await page.getByTestId('psbt-txid').getAttribute('href')).toBe(`#/tx/${'aa'.repeat(32)}?w=`);
+});
+
+test('psbt view exports the processed document for an external signer round trip', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native' });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await page.getByTestId('process-psbt').click();
+  await expect(page.getByTestId('psbt-process-result')).toContainText('Signed');
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.getByTestId('copy-psbt').click();
+  await expect(page.getByTestId('copy-psbt')).toHaveText('Copied');
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(PSBT_FIXTURES.native.process.psbt);
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByTestId('download-psbt').click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('transaction.psbt');
+});
+
+test('psbt view decodes a legacy document and analyzes the next signing role', async ({ page }) => {
+  await mount(page, 'psbt', { psbtDoc: 'legacy' });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.legacy.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-format')).toHaveText('Legacy PSBT');
+  await expect(page.getByTestId('psbt-output-row').first()).toContainText('1.00');
+  await expect(page.getByTestId('psbt-output-row').first()).toContainText(PSBT_FIXTURES.legacy.decode.tx.vout[0].scriptPubKey.addresses[0]);
+  await expect(page.getByTestId('analyze-psbt')).toBeVisible();
+  await page.getByTestId('analyze-psbt').click();
+  await expect(page.getByTestId('psbt-analysis')).toContainText('updater');
+  await expect(page.getByTestId('psbt-analysis-input').first()).toContainText('UTXO missing');
+  const calls = await page.evaluate(() => window.calls);
+  expect(calls.find((c) => c.method === 'decodepsbt').params).toEqual([PSBT_FIXTURES.legacy.psbt]);
+  expect(calls.find((c) => c.method === 'analyzepsbt').params).toEqual([PSBT_FIXTURES.legacy.psbt]);
+});
+
+test('psbt view stops at an incomplete wallet signature without finalize or broadcast', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native', psbtIncomplete: true });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await page.getByTestId('process-psbt').click();
+  await expect(page.getByTestId('psbt-process-result')).toContainText('could not finish signing');
+  await expect(page.getByTestId('psbt-process-error')).toContainText('some slots lack signatures');
+  await expect(page.getByTestId('finalize-psbt')).toHaveCount(0);
+  await expect(page.getByTestId('broadcast-psbt')).toHaveCount(0);
+  expect(await page.evaluate(() => window.calls.some((c) => c.method === 'finalizepsbt'))).toBe(false);
+});
+
+test('psbt view rejects empty and non-base64 input without any RPC', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native' });
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-input-error')).toHaveText('enter a PSBT');
+  expect(await page.evaluate(() => window.calls)).toEqual([]);
+  await page.getByTestId('psbt-input').fill('not base64!');
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByTestId('psbt-input-error')).toHaveText('this does not look like a base64 PSBT');
+  expect(await page.evaluate(() => window.calls)).toEqual([]);
+});
+
+test('psbt view surfaces a decode failure without rendering a document', async ({ page }) => {
+  await mount(page, 'psbt', { native: true, psbtDoc: 'native', fail: 'decodepsbt' });
+  await page.getByTestId('psbt-input').fill(PSBT_FIXTURES.native.psbt);
+  await page.getByTestId('decode-psbt').click();
+  await expect(page.getByRole('alert')).toContainText('RPC denied');
+  await expect(page.getByTestId('psbt-decoded')).toHaveCount(0);
+  expect(await page.evaluate(() => window.calls.some((c) => c.method === 'analyzepsbt'))).toBe(false);
 });

@@ -81,7 +81,7 @@ export function Modal({ title, onClose, children, wide = false }) {
     </div>`;
 }
 
-export function CopyButton({ text, label = 'Copy', toast }) {
+export function CopyButton({ text, label = 'Copy', toast, testid }) {
   const [done, setDone] = useState(false);
   const copy = async () => {
     try {
@@ -92,7 +92,7 @@ export function CopyButton({ text, label = 'Copy', toast }) {
       toast?.('Copy failed: the browser refused clipboard access', 'error');
     }
   };
-  return html`<button type="button" class="secondary" onClick=${copy}>${done ? 'Copied' : label}</button>`;
+  return html`<button type="button" class="secondary" data-testid=${testid} onClick=${copy}>${done ? 'Copied' : label}</button>`;
 }
 
 /** QR code as SVG. */

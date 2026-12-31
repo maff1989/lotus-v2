@@ -10,6 +10,7 @@ const NAV = [
   ['send', 'Send'],
   ['receive', 'Receive'],
   ['transactions', 'Transactions'],
+  ['psbt', 'PSBT'],
   ['wallets', 'Wallets'],
   ['peers', 'Peers'],
   ['messages', 'Sign / verify message'],

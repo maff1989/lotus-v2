@@ -12,6 +12,7 @@ import { OverviewView } from './views/overview.js';
 import { SendView } from './views/send.js';
 import { ReceiveView } from './views/receive.js';
 import { TransactionsView } from './views/transactions.js';
+import { PsbtView } from './views/psbt.js';
 import { PeersView } from './views/peers.js';
 import { ConsoleView } from './views/console.js';
 import { NodeView } from './views/nodeinfo.js';
@@ -37,6 +38,7 @@ const VIEWS = {
   receive: ReceiveView,
   transactions: TransactionsView,
   tx: TransactionsView,
+  psbt: PsbtView,
   peers: PeersView,
   console: ConsoleView,
   node: NodeView,
