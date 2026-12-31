@@ -37,9 +37,11 @@ async function mount(page, kind, config = {}) {
     const { fromRpc, toRpc } = await import('/wallet/lib/amount.js');
     const { bytesToHex, taggedBlake3 } = await import('/wallet/lib/mining-hashes.js');
     const { decodeTyped, encode } = await import('/wallet/lib/xpiaddr.js');
+    const { RpcError } = await import('/wallet/lib/rpc.js');
     const { MessagesView } = await import('/wallet/views/messages.js');
     const { MiningView } = await import('/wallet/views/mining.js');
     window.calls = [];
+    window.lockedOutpoints = (config.lockedUtxos ?? []).map((o) => ({ ...o }));
     window.workerStarts = 0; window.workerStops = 0;
     if (config.fakeWorker) {
       Object.defineProperty(navigator, 'gpu', { configurable: true, value: {} });
@@ -54,7 +56,7 @@ async function mount(page, kind, config = {}) {
     const discovered = new ChainConfig(discovery);
     const profile = config.disableGpu ? { ...discovered, mining: { supported: false, reason: 'GPU mining is unavailable for this configuration.' } }
       : config.pow ? { ...discovered, mining: { supported: true, descriptor: config.pow } } : discovered;
-    const state = { wallets: config.loaded ?? [], wallet: kind === 'receive' || kind === 'send' || kind === 'mining' || (kind === 'messages' && !config.noWallet) ? '' : null, net: { networkactive: true }, profile };
+    const state = { wallets: config.loaded ?? [], wallet: kind === 'receive' || kind === 'send' || kind === 'mining' || (kind === 'messages' && !config.noWallet) ? '' : null, net: { networkactive: true }, profile, balances: config.balances ?? null };
     const txid = config.txid ?? 'aa'.repeat(32);
     const changeRoot = '44'.repeat(32);
     let templateOutputs;
@@ -85,6 +87,7 @@ async function mount(page, kind, config = {}) {
         }
         if (method === 'walletcreatefundedpsbt') return { fee: '0.01' };
         if (method === 'sendmany') return txid;
+        if (method === 'send') return txid;
         if (method === 'gettransaction') return { fee: '-0.01' };
         if (method === 'listreceivedbyaddress') return window.generatedLabel === undefined ? [] : [{ address: 'ecregtest:qqtestaddress', label: window.generatedLabel, amount: 0, confirmations: 0 }];
       },
@@ -94,6 +97,19 @@ async function mount(page, kind, config = {}) {
       rpc: { async call(method, params, opts) {
         window.calls.push({ method, params, ...(opts ? { wallet: opts.wallet } : {}) });
         if (config.fail && method === config.fail) throw new Error(config.failureMessage ?? 'RPC denied');
+        if (method === 'listunspent') return config.unspents ?? [];
+        if (method === 'listlockunspent') return window.lockedOutpoints;
+        if (method === 'lockunspent') {
+          const [unlock, outs] = params;
+          const key = (o) => `${o.txid}:${o.vout}`;
+          const set = new Set(window.lockedOutpoints.map(key));
+          for (const o of outs) { if (unlock) set.delete(key(o)); else set.add(key(o)); }
+          window.lockedOutpoints = [...set].map((k) => {
+            const i = k.lastIndexOf(':');
+            return { txid: k.slice(0, i), vout: Number(k.slice(i + 1)) };
+          });
+          return true;
+        }
         if (method === 'validateaddress') {
           const address = params[0];
           return config.native && address.startsWith(profile.address.nativeHrp)
@@ -167,7 +183,19 @@ async function mount(page, kind, config = {}) {
           return { name: params[0] };
         }
         if (method === 'setnetworkactive') state.net = { ...state.net, networkactive: params[0] };
-      } },
+      },
+        // Same contract as the real client's batch: one logical call per entry,
+        // failed calls surface as error results instead of throwing.
+        async batch(calls, opts) {
+          return Promise.all(calls.map(async ([method, params = []]) => {
+            try {
+              return await this.call(method, params, opts);
+            } catch (e) {
+              return new RpcError(-1, e?.message ?? String(e), method);
+            }
+          }));
+        },
+      },
     };
     app.chainAdaptor = new ChainAdaptor({ rpc: app.rpc });
     app.chainAdaptor.config = new ChainConfig(discovery);
@@ -625,4 +653,102 @@ test('native review validates the newly edited recipient and shows exact net amo
   await expect(dialog).toContainText('after fee');
   const calls = await page.evaluate(() => window.calls);
   expect(calls.find((c) => c.method === 'walletcreatefundednativepsbt').params).toEqual([[{ [next]: '1.000000' }], [0]]);
+});
+
+
+const legacyUnspents = [
+  { txid: 'ab'.repeat(32), vout: 0, address: 'ecregtest:qqtestaddress', label: 'coffee', scriptPubKey: '76a9140088ac',
+    amount: 12.5, confirmations: 6, spendable: true, solvable: true, safe: true },
+  { txid: 'cd'.repeat(32), vout: 3, address: 'ecregtest:qrfresh', scriptPubKey: '76a9140188ac',
+    amount: 0.25, confirmations: 1, spendable: true, solvable: true, safe: true },
+  { txid: 'ef'.repeat(32), vout: 1, address: 'ecregtest:qrwatch', label: 'watch only', scriptPubKey: '00',
+    amount: 100, confirmations: 120, spendable: false, solvable: true, safe: true },
+];
+
+test('legacy coin control funds the review and the send from selected inputs and a custom change address', async ({ page }) => {
+  await mount(page, 'send', { unspents: legacyUnspents });
+  await page.getByLabel('Pay to').fill('ecregtest:qqtestaddress');
+  await expect(page.locator('.address-status')).toHaveText('✓ valid');
+  await page.getByLabel(/^Amount/).fill('1');
+  await page.getByLabel('Subtract fee from amount').check();
+  await page.getByTestId('open-inputs').click();
+  const drawer = page.getByRole('dialog', { name: 'Select inputs' });
+  await expect(drawer).toBeVisible();
+  await expect(page.getByTestId('utxo-row')).toHaveCount(3);
+  await expect(page.getByTestId('utxo-amount').first()).toContainText('12.50');
+  await expect(page.getByTestId('utxo-select').nth(2)).toBeDisabled();
+  await page.getByTestId('utxo-select').first().check();
+  await drawer.getByLabel('Custom change address').fill('ecregtest:qrchange');
+  await expect(drawer.locator('.address-status')).toHaveText('✓ valid');
+  await page.getByTestId('apply-inputs').click();
+  await expect(page.getByRole('dialog', { name: 'Select inputs' })).toHaveCount(0);
+  await expect(page.getByTestId('coin-control-summary')).toContainText('1 input selected');
+  await page.getByRole('button', { name: 'Review' }).click();
+  await expect(page.getByRole('dialog', { name: 'Confirm payment' })).toBeVisible();
+  await page.getByTestId('confirm-send').click();
+  await expect(page.getByTestId('sent-txid')).toHaveText('aa'.repeat(32));
+  const calls = await page.evaluate(() => window.calls);
+  expect(calls.filter((c) => c.method === 'listunspent')).toEqual([{ method: 'listunspent', params: [], wallet: '' }]);
+  expect(calls.filter((c) => c.method === 'listlockunspent')).toEqual([{ method: 'listlockunspent', params: [], wallet: '' }]);
+  expect(calls.find((c) => c.method === 'walletcreatefundedpsbt').params).toEqual([
+    [{ txid: 'ab'.repeat(32), vout: 0 }],
+    [{ 'ecregtest:qqtestaddress': '1.00' }],
+    0,
+    { subtractFeeFromOutputs: [0], changeAddress: 'ecregtest:qrchange' },
+  ]);
+  expect(calls.find((c) => c.method === 'send').params).toEqual([
+    { 'ecregtest:qqtestaddress': '1.00' },
+    { inputs: [{ txid: 'ab'.repeat(32), vout: 0 }], change_address: 'ecregtest:qrchange', subtract_fee_from_outputs: [0] },
+  ]);
+  expect(calls.some((c) => c.method === 'sendmany')).toBe(false);
+});
+
+test('legacy coin control requires a selected input before a custom change address can apply', async ({ page }) => {
+  await mount(page, 'send', { unspents: legacyUnspents });
+  await page.getByTestId('open-inputs').click();
+  const drawer = page.getByRole('dialog', { name: 'Select inputs' });
+  await expect(drawer).toBeVisible();
+  await expect(page.getByTestId('apply-inputs')).toBeEnabled();
+  await drawer.getByLabel('Custom change address').fill('ecregtest:qrchange');
+  await expect(drawer.locator('.address-status')).toHaveText('✓ valid');
+  await expect(page.getByTestId('apply-inputs')).toBeDisabled();
+});
+
+test('native coin control lists inputs with lock toggles only and no manual selection', async ({ page }) => {
+  await mount(page, 'send', {
+    native: true,
+    unspents: [
+      { txid: 'ab'.repeat(32), vout: 0, address: 'rxpi1qone', scriptPubKey: '00', amount: 5.25, confirmations: 4, spendable: true, solvable: true, safe: true },
+      { txid: 'cd'.repeat(32), vout: 2, address: 'rxpi1qtwo', scriptPubKey: '01', amount: 2.5, confirmations: 10, spendable: true, solvable: true, safe: true },
+    ],
+    balances: { mine: { trusted: '7.75', untrusted_pending: '0.00', immature: '2.50' } },
+  });
+  await page.getByTestId('open-inputs').click();
+  const drawer = page.getByRole('dialog', { name: 'Select inputs' });
+  await expect(drawer).toBeVisible();
+  await expect(page.getByTestId('utxo-row')).toHaveCount(2);
+  await expect(page.getByTestId('utxo-select')).toHaveCount(0);
+  await expect(page.getByTestId('change-address')).toHaveCount(0);
+  await expect(page.getByTestId('coin-control-note')).toContainText('confirmed inputs automatically');
+  await expect(page.getByTestId('coin-control-note')).toContainText('Locked inputs are excluded');
+  await expect(page.getByTestId('immature-footnote')).toContainText('2.50');
+  const lock = page.getByTestId('utxo-lock').first();
+  await lock.click();
+  expect(await page.evaluate(() => window.calls.find((c) => c.method === 'lockunspent').params)).toEqual([false, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
+  await expect(lock).toHaveAttribute('aria-pressed', 'true');
+  await expect(lock).toHaveText('Unlock');
+  await lock.click();
+  expect(await page.evaluate(() => window.calls.filter((c) => c.method === 'lockunspent')[1].params)).toEqual([true, [{ txid: 'ab'.repeat(32), vout: 0 }]]);
+  await expect(lock).toHaveAttribute('aria-pressed', 'false');
+  await expect(lock).toHaveText('Lock');
+});
+
+test('coin control drawer omits the immature footnote when nothing is immature', async ({ page }) => {
+  await mount(page, 'send', {
+    unspents: legacyUnspents,
+    balances: { mine: { trusted: '12.75', untrusted_pending: '0.00', immature: '0.00' } },
+  });
+  await page.getByTestId('open-inputs').click();
+  await expect(page.getByRole('dialog', { name: 'Select inputs' })).toBeVisible();
+  await expect(page.getByTestId('immature-footnote')).toHaveCount(0);
 });

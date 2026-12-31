@@ -12,7 +12,7 @@ const SCOPE = new URL('./', self.location).pathname; // "/wallet/"
 // Precached in development; release bundles precache every file listed in BUNDLE.json.
 const PRECACHE = [
   '', 'index.html', 'app.css', 'main.js', 'app.js', 'router.js', 'manifest.webmanifest',
-  'lib/message-signing.js', 'lib/chain-adaptor.js', 'lib/chainconfig.js', 'lib/mining-hashes.js', 'lib/mining-work.js', 'lib/browser-miner.js', 'lib/pool-mining.js', 'lib/browser-pool-miner.js',
+  'lib/message-signing.js', 'lib/chain-adaptor.js', 'lib/chainconfig.js', 'lib/coincontrol.js', 'lib/mining-hashes.js', 'lib/mining-work.js', 'lib/browser-miner.js', 'lib/pool-mining.js', 'lib/browser-pool-miner.js',
   'lib/lotus-rpc-hash.js',
   'lib/native-payment.js',
   'mining/worker.js', 'mining/sha256d.wgsl', 'mining/blake3.wgsl',
